@@ -1,0 +1,229 @@
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: validator1-sa
+  namespace: besu
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: validator1-key-read-role
+  namespace: besu
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: [besu-validator1-key]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["services"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: validator1-rb
+  namespace: besu
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: validator1-key-read-role
+subjects:
+  - kind: ServiceAccount
+    name: validator1-sa
+    namespace: besu
+
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: validator1
+  labels:
+    app: validator1
+  namespace: besu
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: validator1
+      restartcontroller: "true"
+  serviceName: besu-validator1
+  template:
+    metadata:
+      labels:
+        app: validator1
+        restartcontroller: "true"
+      annotations:
+        reloader.stakater.com/search: "true"
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9545"
+        prometheus.io/path: "/metrics"
+    spec:
+      serviceAccountName: validator1-sa
+      initContainers:
+        - name: init-wait
+          image: localhost/blockchain/sincronizador:latest
+          imagePullPolicy: IfNotPresent
+      containers:
+        - name: validator1
+          #image: hyperledger/besu:23.10.2
+          image: localhost/blockchain/besu-plugin:latest
+          imagePullPolicy: IfNotPresent
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Ki
+            limits:
+              cpu: 500m
+              memory: 1024Mi
+          env:
+            #- name: BESU_P2P_HOST
+            #  value: "192.168.1.1"
+            #- name: BESU_P2P_HOST
+            #  value: $(BESU_VALIDATOR1_PORT_30303_TCP_ADDR)
+            - name: BOOT_NODE_1
+              value: "bootnode1-0.besu-bootnode1.besu.svc.cluster.local"
+              #value: BESU_BOOTNODE1_PORT_30303_TCP_ADDR
+            - name: LOG4J_CONFIGURATION_FILE
+              value: /config/log/log4j2.xml
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: NODE_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.hostIP
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: BOOTNODE1_PUBKEY
+              valueFrom:
+                configMapKeyRef:
+                  name: besu-validators-configmap
+                  key: bootnode1PubKey
+            - name: BOOTNODE2_PUBKEY
+              valueFrom:
+                configMapKeyRef:
+                  name: besu-validators-configmap
+                  key: bootnode2PubKey
+            - name: BESU_XDNS_ENABLED
+              value: "true"
+            - name: BESU_XDNS_UPDATE_ENABLED
+              value: "true"
+          volumeMounts:
+            - name: key
+              mountPath: /secrets
+              readOnly: true
+            - name: genesis-config
+              mountPath: /etc/genesis
+              readOnly: true
+            - name: config-toml
+              mountPath: /etc/besu
+              readOnly: true
+            - name: node-permissions
+              mountPath: /etc/permissions
+            - name: data
+              mountPath: /data
+            - name: static-nodes
+              mountPath: /config/static
+            - name: log-config
+              mountPath: /config/log
+          ports:
+            - containerPort: 8545
+              name: json-rpc
+              protocol: TCP
+            - containerPort: 8546
+              name: ws
+              protocol: TCP
+            - containerPort: 8547
+              name: graphql
+              protocol: TCP
+            - containerPort: 30303
+              name: rlpx
+              protocol: TCP
+            - containerPort: 30303
+              name: discovery
+              protocol: UDP
+            - name: metrics
+              containerPort: 9545
+              protocol: TCP
+          command:
+            - /bin/sh
+            - -c
+          args:
+            - |
+              exec /start.sh \
+                --node-private-key-file=/secrets/nodekey \
+                --config-file=/etc/besu/config.toml \
+                --Xdns-enabled=true --Xdns-update-enabled=true \
+                --nat-method NONE \
+                --bootnodes=enode://${BOOTNODE1_PUBKEY}@${BOOT_NODE_1}:30303,enode://${BOOTNODE2_PUBKEY}@bootnode2-0.besu-bootnode2.besu.svc.cluster.local:30303
+          # Se comenta porque al llamar a liveness de besu nunca va a estar OK, con lo que no empieza el liveness, que es el que puede hacer reiniciar un nodo
+          # Se podria descomentar si Besu tuviera endpoint que indicara que ha arrancado bien, pero no tiene
+          #startupProbe:
+          #  httpGet:
+          #    path: /liveness
+          #    port: 8545
+          #  initialDelaySeconds: 15
+          #  periodSeconds: 18
+          #  failureThreshold: 10
+          # Si no esta conectado al menos a un nodo se marca como no ready
+          readinessProbe:
+            httpGet:
+              #path: /readiness?minPeers=1
+              port: 8545
+              scheme: HTTP
+            failureThreshold: 1
+            periodSeconds: 60
+          # Cuando el nodo no esta ready devuelve 503 a RPC asi que si al tercer intento sigue igual se reinicia
+          livenessProbe:
+            httpGet:
+              path: /readiness?minPeers=1
+              port: 8545
+              scheme: HTTP
+            failureThreshold: 3
+            periodSeconds: 10
+            initialDelaySeconds: 180          
+      volumes:
+        - name: log-config
+          configMap:
+            name: log-configmap
+        - name: key
+          secret:
+            secretName: besu-validator1-key
+        - name: genesis-config
+          configMap:
+            name: besu-genesis-configmap
+        - name: config-toml
+          configMap:
+            name: besu-config-toml-configmap
+        - name: node-permissions
+          configMap:
+            name: besu-node-permissions-configmap
+        #- name: data
+          #emptyDir:
+          #  sizeLimit: "1Gi"
+          #persistentVolumeClaim:
+            #claimName: besu-local
+        - name: static-nodes
+          configMap:
+            name: besu-peers
+            defaultMode: 420
+            items:
+              - key: static-nodes.json
+                path: static-nodes.json
+  volumeClaimTemplates:
+    - metadata:
+        namespace: besu
+        name: data
+      spec:
+        #storageClassName: hostpath
+        #storageClassName: csi-hostpath-sc
+        accessModes:
+          - ReadWriteOnce
+        resources:
+          requests:
+            storage: 1Gi
